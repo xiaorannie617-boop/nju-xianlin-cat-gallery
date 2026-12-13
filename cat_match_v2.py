@@ -152,6 +152,8 @@ def initialize_model(*, rebuild=False):
         print(f"MAOYUAN_VECTOR_CACHE_HIT sentences={len(sentences)}", flush=True)
         return
     print("MAOYUAN_VECTOR_CACHE_MISS", flush=True)
+    if not rebuild:
+        raise RuntimeError("Run build_maoyuan_vectors.py before deployment")
     total = len(sentences)
     print(f"正在预计算《猫苑》句子向量：共{total}句，每批1句……", flush=True)
     # Keep the existing model, sentence text, normalization and scoring unchanged.

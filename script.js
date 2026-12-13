@@ -33,8 +33,7 @@ fetch("cats_detail.json")
         console.log(
             "猫苑数据库加载成功，共",
             cats.length,
-            "只猫咪",
-            cats
+            "只猫咪"
         );
 
 
@@ -94,7 +93,7 @@ fetch("cats_detail.json")
                 <div class="record">
                     <h3>⚠️ 猫咪数据库读取失败</h3>
                     <p>
-                        请打开浏览器控制台查看详细错误。
+                        云端暂时无法连接，请稍后重试。<button onclick="location.reload()">重新加载</button>
                     </p>
                     <p>
                         错误信息：

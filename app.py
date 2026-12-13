@@ -18,6 +18,7 @@ app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(32)
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 store = Store()
+create_lock = threading.Lock()
 match_lock = threading.Lock()
 FIELDS = {'名字':40,'活动区域':120,'毛色':100,'体型':100,'性格':500,'常见行为':2000,'发现地点':200,'备注':2000,'性别':20,'绝育情况':30}
 
@@ -103,7 +104,15 @@ def put_map():
 @app.route('/api/public/cats',methods=['POST'])
 @app.route('/api/public/cats/<int:cat_id>',methods=['PUT'])
 def save_cat(cat_id=None):
-    if not store.rows('maoyuan_cats'):
+    if cat_id is None:
+        # Serialize retries on the single Gunicorn worker.
+        with create_lock:
+            return persist_cat(None)
+    return persist_cat(cat_id)
+
+
+def persist_cat(cat_id):
+    if cat_id is None and not store.rows('maoyuan_cats'):
         return jsonify(message='云端尚未完成迁移，请管理员先完成迁移，不要重新录入旧档案'),503
     p=request.get_json(silent=True)
     if not isinstance(p,dict):return jsonify(message='无效资料'),400
@@ -128,7 +137,7 @@ def save_cat(cat_id=None):
     elif not previous:return jsonify(message='新增猫咪请提供照片'),400
     data.pop('id',None);data.pop('_version',None)
     if submission:data['_submission_id']=submission
-    data['猫苑评价']=[];data['匹配状态']='待匹配'
+    data.setdefault('猫苑评价', []);data['匹配状态']='待匹配'
     row=store.write('maoyuan_cats',cat_id,data,previous['revision'] if previous else None)
     print('CLOUD_CAT_SAVED id=%s revision=%s' % (row['id'],row['revision']),flush=True)
     return jsonify(status='success',cat=cat_view(row)),200 if previous else 201
@@ -136,6 +145,7 @@ def save_cat(cat_id=None):
 
 @app.route('/api/public/cats/<int:cat_id>/match',methods=['POST'])
 def match_cat(cat_id):
+    begin=perf_counter()
     row=store.cat(cat_id)
     if not row:return jsonify(message='找不到猫咪'),404
     p=request.get_json(silent=True) or {}
@@ -143,16 +153,18 @@ def match_cat(cat_id):
     if not match_lock.acquire(blocking=False):return jsonify(message='另一个匹配任务正在进行，档案已保存，请稍后重试匹配'),429
     try:
         started=perf_counter()
-        from cat_match_v2 import match_catyuan
+        from cat_match_v2 import match_catyuan, initialize_model
         imported=perf_counter()
         cat=cat_view(row)
         existing=[c for c in cats() if c['id']!=cat_id]
         loaded=perf_counter()
+        initialize_model()
+        ready=perf_counter()
         results=match_catyuan(cat,existing_cats=existing)
         matched=perf_counter()
         data=dict(row['data'],猫苑评价=results,匹配状态='完成')
         updated=store.write('maoyuan_cats',cat_id,data,row['revision'])
-        print('CLOUD_MATCH_TIMING id=%s import=%.2fs read=%.2fs match=%.2fs write=%.2fs' % (cat_id,imported-started,loaded-imported,matched-loaded,perf_counter()-matched),flush=True)
+        print('CLOUD_MATCH_TIMING id=%s import=%.2fs read=%.3fs model=%.3fs match=%.3fs write=%.3fs' % (cat_id,imported-started,started-begin+loaded-imported,ready-loaded,matched-ready,perf_counter()-matched),flush=True)
         return jsonify(status='success',cat=cat_view(updated))
     except CloudError:raise
     except Exception:
@@ -164,7 +176,12 @@ def match_cat(cat_id):
 @app.route('/images/<path:name>')
 def image(name):
     if '/' in name or '\\' in name or name.startswith('.'):abort(404)
-    raw,mime=store.image(name)
+    try:
+        raw,mime=store.image(name)
+    except CloudError:
+        if name == 'campus-map.jpg':
+            return send_from_directory('images',name,max_age=300)
+        raise
     return Response(raw,content_type=mime,headers={'Cache-Control':'public,max-age=3600','X-Content-Type-Options':'nosniff'})
 
 
@@ -202,6 +219,11 @@ def image_thumbnail(name):
         'Cache-Control': 'public, max-age=3600',
         'X-Content-Type-Options': 'nosniff',
     })
+
+
+@app.get('/healthz')
+def health():
+    return jsonify(service='gallery',release='cache-20261213',vectors=Path(__file__).with_name('maoyuan_vectors.npz').is_file())
 
 
 @app.route('/api/storage_status')

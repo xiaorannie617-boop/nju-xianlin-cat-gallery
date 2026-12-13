@@ -26,7 +26,7 @@ fetch("cats_detail.json")
         document.getElementById("detail").innerHTML = `
             <div class="cat-card">
                 <h2>暂时无法读取猫咪档案</h2>
-                <p>请检查 cats_detail.json 是否存在。</p>
+                <p>云端连接失败，请稍后重试。<a href="/">返回猫咪图鉴</a></p>
             </div>
         `;
     });
@@ -178,6 +178,7 @@ function showDetail() {
         cat["猫苑评价"].length > 0
     ) {
 
+        if (cat["匹配状态"] === "待匹配") html += "<p>资料已更新，以下为上一次匹配结果。</p>";
         cat["猫苑评价"].forEach(item => {
 
             html += `

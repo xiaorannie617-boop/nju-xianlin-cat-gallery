@@ -113,13 +113,19 @@ form.oninput=markDirty;
 $('photo').onchange=async()=>{const file=$('photo').files[0];if(!file)return;if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>10*1024*1024){$('photo').value='';status('请选择10 MB以内的JPG、PNG或WebP图片。','error');return;}busy=true;$('save').disabled=true;try{picture=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(Error('图片读取失败'));r.readAsDataURL(file);});showPhoto(picture);markDirty();}catch(e){status(e.message,'error');}finally{busy=false;$('save').disabled=false;}};
 window.addEventListener('message',event=>{if(event.origin!==parentOrigin||event.source!==window.parent||event.data?.type!=='maoyuan:prefill')return;draft=event.data.draft;$('import').hidden=!draft;if($('mode').value==='new'&&!dirty)importDraft();});
 async function matchSaved(cat){
- status('档案和照片已存入云端，正在匹配《猫苑》；匹配失败也不会删除档案。');
+ const start=Date.now();
+ const update=()=>status('档案已保存。正在匹配《猫苑》，已等待 '+Math.floor((Date.now()-start)/1000)+' 秒。首次加载可能较慢，无需重复新增。','success');
+ update();
+ const timer=setInterval(update,1000);
+ const controller=new AbortController();
+ const timeout=setTimeout(()=>controller.abort(),120000);
  try{
-  const response=await fetch('/api/public/cats/'+cat.id+'/match',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({_version:cat._version})});
+  const response=await fetch('/api/public/cats/'+cat.id+'/match',{signal:controller.signal,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({_version:cat._version})});
   let result;try{result=await response.json();}catch{throw Error('匹配服务中断，但档案已保存。请重新载入列表后单独重试匹配，不要重复新增。');}
   if(!response.ok)throw Error(result.message||'匹配未完成，档案已保存');
   applySaved(result.cat);status('云端档案和古籍匹配已保存，正在同步猫谱。','success');
- }catch(e){status(e.message,'error');}
+ }catch(e){status('档案已保存。'+(e.name==='AbortError'||e instanceof TypeError?'连接超时或中断，请刷新列表确认结果，再单独重试匹配。':e.message),'error');}
+ finally{clearInterval(timer);clearTimeout(timeout);}
 }
 function controls(disabled){busy=disabled;form.setAttribute('aria-busy',String(disabled));Array.from(document.querySelectorAll('input,textarea,select,button')).forEach(e=>e.disabled=disabled);}
 $('rematch').onclick=async()=>{if(busy)return;if(!current||dirty){status('请先选择已保存的猫咪；有修改时请先保存档案。','error');return;}controls(true);try{await matchSaved(current);}finally{controls(false);}};
