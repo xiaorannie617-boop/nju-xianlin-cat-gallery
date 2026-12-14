@@ -23,6 +23,24 @@ match_lock = threading.Lock()
 FIELDS = {'名字':40,'活动区域':120,'毛色':100,'体型':100,'性格':500,'常见行为':2000,'发现地点':200,'备注':2000,'性别':20,'绝育情况':30}
 
 
+@app.after_request
+def allow_main_site_editor(response):
+    origin = request.headers.get('Origin')
+    path = request.path
+    public_editor = (
+        path in {'/healthz', '/api/public/cats', '/api/public/map_areas'}
+        or path.startswith('/api/public/cats/')
+    )
+    if public_editor:
+        response.vary.add('Origin')
+        if origin == 'https://maoyuanjinlu.netlify.app':
+            response.headers['Access-Control-Allow-Origin'] = origin
+            if request.method == 'OPTIONS':
+                response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, OPTIONS'
+                response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    return response
+
+
 @app.errorhandler(CloudError)
 def cloud_error(error):
     status = 409 if error.status == 409 else 503
