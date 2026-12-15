@@ -87,6 +87,7 @@ maoyuan_vectors = None
 
 
 _model_init_lock = threading.Lock()
+_encode_lock = threading.Lock()
 
 
 def serialized_initialization(func):
@@ -144,7 +145,12 @@ def initialize_model(*, rebuild=False):
     import torch
     from sentence_transformers import SentenceTransformer
     torch.set_num_threads(1)
-    pending_model = SentenceTransformer(MODEL_PATH, device="cpu", **({"revision": REVISION} if REVISION else {}))
+    model_options = {"revision": REVISION} if REVISION else {}
+    try:
+        # Cached weights do not need an outbound model hub check at runtime.
+        pending_model = SentenceTransformer(MODEL_PATH, device="cpu", local_files_only=True, **model_options)
+    except OSError:
+        pending_model = SentenceTransformer(MODEL_PATH, device="cpu", **model_options)
     pending_model.eval()
     pending_vectors = None if rebuild else load_vectors(pending_model.get_sentence_embedding_dimension())
     if pending_vectors is not None:
@@ -972,36 +978,19 @@ def context_penalty(text):
 # 9. 单个特征召回候选
 # ============================================================
 
-def get_candidates(feature,feature_type,candidate_n=20):
+def encode_features(texts):
     initialize_model()
-
-    # --------------------------------------------------------
-    # 现代特征向量
-    # --------------------------------------------------------
-
-    feature_vector = model.encode(
-
-        [feature],
-
-        normalize_embeddings=True
-
-    )
-
-    # --------------------------------------------------------
-    # 《猫苑》句子
-    # --------------------------------------------------------
+    with _encode_lock:
+        return model.encode(texts, batch_size=min(4, len(texts)), normalize_embeddings=True,
+                            convert_to_numpy=True, show_progress_bar=False)
 
 
-    # --------------------------------------------------------
-    # 《猫苑》向量
-    # --------------------------------------------------------
+def get_candidates(feature, feature_type, candidate_n=20, feature_vector=None):
+    if feature_vector is None:
+        feature_vector = encode_features([feature])[0]
 
-
-    # --------------------------------------------------------
-    # 语义相似度
-    # --------------------------------------------------------
-
-    similarities = np.dot(maoyuan_vectors, feature_vector[0])
+    similarities = np.dot(maoyuan_vectors, feature_vector)
+    modern_direction = personality_direction_evidence(feature) if feature_type == "性格" else None
 
     candidates = []
 
@@ -1019,6 +1008,7 @@ def get_candidates(feature,feature_type,candidate_n=20):
 
         evidence_score = 0
         evidence_reasons = []
+        penalty, penalty_reasons = context_penalty(text)
 
         # ----------------------------------------------------
         # 捕猎
@@ -1061,9 +1051,6 @@ def get_candidates(feature,feature_type,candidate_n=20):
             # ------------------------------------------------
             # 现代猫咪的正负性格方向
             # ------------------------------------------------
-
-            modern_direction = \
-                personality_direction_evidence(feature)
 
             modern_positive = \
                 modern_direction["positive_words"]
@@ -1133,7 +1120,7 @@ def get_candidates(feature,feature_type,candidate_n=20):
             # 候选 = 驯良、和柔、善媚
             #
             # 虽然语义上很像“亲人”，
-            # 但是没有负向性格，因此应该降分。
+            # 但是没有负向性格，保留该语境提醒。
             # ------------------------------------------------
 
             if (
@@ -1141,8 +1128,6 @@ def get_candidates(feature,feature_type,candidate_n=20):
                 and candidate_positive
                 and not candidate_negative
             ):
-                penalty -= 3.0
-
                 evidence_reasons.append(
                     "性格方向冲突："
                     "猫咪存在负向性格，"
@@ -1154,7 +1139,7 @@ def get_candidates(feature,feature_type,candidate_n=20):
             #
             # 如果现代猫明确温顺，
             # 《猫苑》却明确描述不驯、凶、咬人，
-            # 也应该降低分数。
+            # 也保留该语境提醒。
             # ------------------------------------------------
 
             if (
@@ -1162,8 +1147,6 @@ def get_candidates(feature,feature_type,candidate_n=20):
                 and not modern_negative
                 and candidate_negative
             ):
-                penalty -= 2.5
-
                 evidence_reasons.append(
                     "性格方向冲突："
                     "猫咪主要为正向性格，"
@@ -1173,9 +1156,6 @@ def get_candidates(feature,feature_type,candidate_n=20):
         # ----------------------------------------------------
         # 其他
         # ----------------------------------------------------
-
-        penalty, penalty_reasons = \
-            context_penalty(text)
 
         # ----------------------------------------------------
         # 最终分数
@@ -1271,7 +1251,11 @@ def select_candidates(features, pools, usage, identity="", score_margin=2.0):
 
 
 def match_all_features(features, usage=None, identity=""):
-    pools = [get_candidates(f["特征"], f["类型"], candidate_n=60) for f in features]
+    if not features:
+        return []
+    vectors = encode_features([feature["特征"] for feature in features])
+    pools = [get_candidates(feature["特征"], feature["类型"], candidate_n=60, feature_vector=vector)
+             for feature, vector in zip(features, vectors)]
     return select_candidates(features, pools, usage if usage is not None else Counter(), identity)
 
 

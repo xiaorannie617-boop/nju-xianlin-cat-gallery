@@ -20,6 +20,9 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 store = Store()
 create_lock = threading.Lock()
 match_lock = threading.Lock()
+warmup_lock = threading.Lock()
+warmup_state = 'idle'
+warmup_retry_at = 0.0
 FIELDS = {'名字':40,'活动区域':120,'毛色':100,'体型':100,'性格':500,'常见行为':2000,'发现地点':200,'备注':2000,'性别':20,'绝育情况':30}
 
 
@@ -161,10 +164,39 @@ def persist_cat(cat_id):
     return jsonify(status='success',cat=cat_view(row)),200 if previous else 201
 
 
+def prepare_matcher():
+    """Warm the encoder in parallel with the form. Never submit or change a cat."""
+    global warmup_state
+    with warmup_lock:
+        if warmup_state in {'loading', 'ready'} or perf_counter() < warmup_retry_at:
+            return warmup_state
+        warmup_state = 'loading'
+        threading.Thread(target=warm_matcher, name='maoyuan-warmup', daemon=True).start()
+        return warmup_state
+
+
+def warm_matcher():
+    global warmup_state, warmup_retry_at
+    start = perf_counter()
+    try:
+        from cat_match_v2 import encode_features
+        # Prime the actual inference path, including tokenizer and CPU workspaces.
+        encode_features(["校园猫咪性格温顺"])
+        with warmup_lock:
+            warmup_state = 'ready'
+        print(f'CLOUD_MATCH_WARMUP seconds={perf_counter()-start:.3f}', flush=True)
+    except Exception:
+        with warmup_lock:
+            warmup_state = 'failed'
+            warmup_retry_at = perf_counter() + 30
+        app.logger.exception('CLOUD_MATCH_WARMUP_FAILED')
+
+
 @app.route('/api/public/cats/<int:cat_id>/match',methods=['POST'])
 def match_cat(cat_id):
     begin=perf_counter()
-    row=store.cat(cat_id)
+    catalog=store.rows('maoyuan_cats')
+    row=next((item for item in catalog if item['id']==cat_id),None)
     if not row:return jsonify(message='找不到猫咪'),404
     p=request.get_json(silent=True) or {}
     if str(p.get('_version'))!=str(row['revision']):raise CloudError(409)
@@ -174,7 +206,7 @@ def match_cat(cat_id):
         from cat_match_v2 import match_catyuan, initialize_model
         imported=perf_counter()
         cat=cat_view(row)
-        existing=[c for c in cats() if c['id']!=cat_id]
+        existing=[cat_view(item) for item in catalog if item['id']!=cat_id]
         loaded=perf_counter()
         initialize_model()
         ready=perf_counter()
@@ -241,7 +273,11 @@ def image_thumbnail(name):
 
 @app.get('/healthz')
 def health():
-    return jsonify(service='gallery',release='cache-20261213',vectors=Path(__file__).with_name('maoyuan_vectors.npz').is_file())
+    state = prepare_matcher() if request.args.get('prepare') == 'match' else warmup_state
+    response = jsonify(service='gallery', release='match-overlap-v1', matcher=state,
+                       vectors=Path(__file__).with_name('maoyuan_vectors.npz').is_file())
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @app.route('/api/storage_status')
