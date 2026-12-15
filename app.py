@@ -1,5 +1,6 @@
 """猫苑图鉴 Supabase持久化版：沿用原网页与低内存匹配模块。"""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from io import BytesIO
 import json
@@ -19,7 +20,9 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 store = Store()
 create_lock = threading.Lock()
-match_lock = threading.Lock()
+match_jobs_lock = threading.Lock()
+match_jobs = {}
+match_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="maoyuan-match")
 warmup_lock = threading.Lock()
 warmup_state = 'idle'
 warmup_retry_at = 0.0
@@ -142,7 +145,10 @@ def persist_cat(cat_id):
         try: submission = str(uuid.UUID(str(p.get('submission_id',''))))
         except ValueError:return jsonify(message='请刷新编辑页后重新提交'),400
         existing=store.rows('maoyuan_cats',{'data->>_submission_id':'eq.'+submission})
-        if existing:return jsonify(status='success',cat=cat_view(existing[0])),200
+        if existing:
+            saved = existing[0]
+            queued = saved['data'].get('匹配状态') == '待匹配' and schedule_match(saved) is not None
+            return jsonify(status='success', cat=cat_view(saved), match_queued=queued), 200
     previous=store.cat(cat_id) if cat_id is not None else None
     if cat_id is not None and previous is None:return jsonify(message='找不到猫咪'),404
     if previous and str(p.get('_version'))!=str(previous['revision']):raise CloudError(409)
@@ -161,7 +167,8 @@ def persist_cat(cat_id):
     data.setdefault('猫苑评价', []);data['匹配状态']='待匹配'
     row=store.write('maoyuan_cats',cat_id,data,previous['revision'] if previous else None)
     print('CLOUD_CAT_SAVED id=%s revision=%s' % (row['id'],row['revision']),flush=True)
-    return jsonify(status='success',cat=cat_view(row)),200 if previous else 201
+    queued = schedule_match(row) is not None
+    return jsonify(status='success', cat=cat_view(row), match_queued=queued), 200 if previous else 201
 
 
 def prepare_matcher():
@@ -192,35 +199,89 @@ def warm_matcher():
         app.logger.exception('CLOUD_MATCH_WARMUP_FAILED')
 
 
+def schedule_match(row):
+    key = (row['id'], row['revision'])
+    with match_jobs_lock:
+        if key in match_jobs:
+            return match_jobs[key]
+        if len(match_jobs) >= 16:
+            return None
+        job = match_executor.submit(run_match, row)
+        match_jobs[key] = job
+
+    def forget(_future):
+        with match_jobs_lock:
+            if match_jobs.get(key) is job:
+                match_jobs.pop(key, None)
+
+    job.add_done_callback(forget)
+    return job
+
+
+def run_match(row):
+    cat_id, revision = row['id'], row['revision']
+    begin = perf_counter()
+    try:
+        # Keep the original ranking and usage balancing, with one catalog read.
+        catalog = store.rows('maoyuan_cats')
+        latest = next((item for item in catalog if item['id'] == cat_id), None)
+        if not latest or latest['revision'] != revision:
+            raise CloudError(409)
+        imported = perf_counter()
+        from cat_match_v2 import match_catyuan, initialize_model
+        initialize_model()
+        ready = perf_counter()
+        results = match_catyuan(cat_view(latest), existing_cats=[cat_view(item) for item in catalog if item['id'] != cat_id])
+        matched = perf_counter()
+        data = dict(latest['data'], 猫苑评价=results, 匹配状态='完成')
+        updated = store.write('maoyuan_cats', cat_id, data, revision)
+        print(f'CLOUD_MATCH_TIMING id={cat_id} read={imported-begin:.3f}s model={ready-imported:.3f}s '
+              f'match={matched-ready:.3f}s write={perf_counter()-matched:.3f}s', flush=True)
+        return updated
+    except CloudError as error:
+        if error.status == 409:
+            raise
+        app.logger.exception('CLOUD_MATCH_STORAGE_FAILED id=%s', cat_id)
+    except Exception:
+        app.logger.exception('CLOUD_MATCH_FAILED id=%s', cat_id)
+
+    try:
+        store.write('maoyuan_cats', cat_id, dict(row['data'], 匹配状态='匹配失败'), revision)
+    except CloudError:
+        pass
+    return None
+
+
+@app.get('/api/public/cats/<int:cat_id>')
+def get_public_cat(cat_id):
+    row = store.cat(cat_id)
+    if not row:
+        return jsonify(message='找不到猫咪'), 404
+    response = jsonify(cat=cat_view(row))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @app.route('/api/public/cats/<int:cat_id>/match',methods=['POST'])
 def match_cat(cat_id):
-    begin=perf_counter()
-    catalog=store.rows('maoyuan_cats')
-    row=next((item for item in catalog if item['id']==cat_id),None)
-    if not row:return jsonify(message='找不到猫咪'),404
-    p=request.get_json(silent=True) or {}
-    if str(p.get('_version'))!=str(row['revision']):raise CloudError(409)
-    if not match_lock.acquire(blocking=False):return jsonify(message='另一个匹配任务正在进行，档案已保存，请稍后重试匹配'),429
-    try:
-        started=perf_counter()
-        from cat_match_v2 import match_catyuan, initialize_model
-        imported=perf_counter()
-        cat=cat_view(row)
-        existing=[cat_view(item) for item in catalog if item['id']!=cat_id]
-        loaded=perf_counter()
-        initialize_model()
-        ready=perf_counter()
-        results=match_catyuan(cat,existing_cats=existing)
-        matched=perf_counter()
-        data=dict(row['data'],猫苑评价=results,匹配状态='完成')
-        updated=store.write('maoyuan_cats',cat_id,data,row['revision'])
-        print('CLOUD_MATCH_TIMING id=%s import=%.2fs read=%.3fs model=%.3fs match=%.3fs write=%.3fs' % (cat_id,imported-started,started-begin+loaded-imported,ready-loaded,matched-ready,perf_counter()-matched),flush=True)
-        return jsonify(status='success',cat=cat_view(updated))
-    except CloudError:raise
-    except Exception:
-        app.logger.exception('CLOUD_MATCH_FAILED id=%s',cat_id)
-        return jsonify(message='档案和照片已保存，匹配未完成，可稍后单独重试'),500
-    finally:match_lock.release()
+    row = store.cat(cat_id)
+    if not row:
+        return jsonify(message='找不到猫咪'),404
+    p = request.get_json(silent=True) or {}
+    if str(p.get('_version')) != str(row['revision']):
+        # A newly queued match may have finished while an older editor was submitting the separate match request.
+        if row['data'].get('匹配状态') == '完成' and str(int(row['revision']) - 1) == str(p.get('_version')):
+            return jsonify(status='success', cat=cat_view(row))
+        raise CloudError(409)
+    job = schedule_match(row)
+    if job is None:
+        return jsonify(message='匹配队列暂满，档案已保存，请稍后重试匹配'),429
+    if request.args.get('background') == '1':
+        return jsonify(status='queued', cat=cat_view(row)),202
+    updated = job.result()
+    if updated is None:
+        return jsonify(message='档案已保存，匹配未完成，可稍后单独重试'),500
+    return jsonify(status='success', cat=cat_view(updated))
 
 
 @app.route('/images/<path:name>')
@@ -274,7 +335,7 @@ def image_thumbnail(name):
 @app.get('/healthz')
 def health():
     state = prepare_matcher() if request.args.get('prepare') == 'match' else warmup_state
-    response = jsonify(service='gallery', release='match-overlap-v1', matcher=state,
+    response = jsonify(service='gallery', release='match-background-v2', matcher=state,
                        vectors=Path(__file__).with_name('maoyuan_vectors.npz').is_file())
     response.headers['Cache-Control'] = 'no-store'
     return response
